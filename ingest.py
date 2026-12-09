@@ -122,3 +122,5 @@ def main():
     chunks = split_documents(docs) #divide os documentos carregados em chunks usando a função split_documents
     index_chunks(chunks) #indexa os chunks resultantes usando a função index_chunks, que cria embeddings e armazena os vetores no diretório especificado
 
+if __name__ == "__main__":
+    main()
