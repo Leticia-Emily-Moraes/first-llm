@@ -92,3 +92,28 @@ def split_documents(docs):
     logger.info(f"{len(docs)} documento(s) -> {len(chunks)} chunk(s) de até {CHUNK_SIZE} caracteres com {CHUNK_OVERLAP} de sobreposição") #registra uma mensagem informando quantos documentos foram divididos em quantos chunks, com o tamanho máximo de cada chunk e a sobreposição entre eles
     return chunks
 
+def index_chunks(chunks):
+    if not chunks: #verifica se a lista de chunks está vazia; caso esteja, registra um erro e encerra o programa
+        logger.error("Nenhum chunk para indexar. Encerrando.")
+        sys.exit(1) #encerra o programa com um código de saída 1, indicando que ocorreu um erro
+    
+    embedding = OllamaEmbeddings(model=EMBED_MODEL) #cria um objeto de embeddings usando o modelo especificado
+    vectorstore = Chroma(
+        collection_name="student_papers",
+        embedding_function=embedding,
+        persist_directory=PERSIST_DIR,
+    ) #cria um objeto de armazenamento de vetores usando a biblioteca Chroma, especificando o nome da coleção, a função de embeddings e o diretório de persistência
+    
+    total = len(chunks)
+    indexed = 0
+    for i in range(0, total, BATCH_SIZE): #itera sobre os chunks em lotes de tamanho BATCH_SIZE, processando cada lote separadamente
+        batch = chunks[i : i + BATCH_SIZE] #cria um lote de chunks a partir da lista de chunks, selecionando os elementos do índice i até i + BATCH_SIZE
+        try:
+            vectorstore.add_documents(batch) #adiciona o lote de chunks ao armazenamento de vetores
+            indexed += len(batch) #atualiza o contador de chunks indexados
+            logger.info(f"Lote {i // BATCH_SIZE + 1}: {indexed}/{total} chunks indexados") #registra uma mensagem informando quantos chunks foram indexados até o momento
+        except Exception as e:
+            logger.error(f"Falha ao indexar lote {i // BATCH_SIZE + 1} (chunks {i}-{i + len(batch)}): {e}") #registra um erro caso ocorra uma exceção durante a indexação do lote de chunks
+    logger.info(f"Indexação concluída: {indexed}/{total} chunks persistidos em '{PERSIST_DIR}/'") #registra uma mensagem informando que a indexação foi concluída, indicando quantos chunks foram persistidos no diretório especificado
+    return vectorstore #retorna o objeto de armazenamento de vetores após a indexação dos chunks
+
