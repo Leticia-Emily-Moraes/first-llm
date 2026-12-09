@@ -82,3 +82,13 @@ def load_documents():
     logger.info(f"{len(loaded_files)} arquivo(s) carregado(s) com sucesso, {len(flat_docs)} documento(s) no total") #registra uma mensagem informando quantos arquivos foram carregados com sucesso e o número total de documentos resultantes
     return flat_docs #retorna a lista de documentos carregados, achatada em uma única lista
 
+def split_documents(docs):
+    splitter = RecursiveCharaxterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", " ", ""],
+    )
+    chunks = splitter.split_documents(docs)
+    logger.info(f"{len(docs)} documento(s) -> {len(chunks)} chunk(s) de até {CHUNK_SIZE} caracteres com {CHUNK_OVERLAP} de sobreposição") #registra uma mensagem informando quantos documentos foram divididos em quantos chunks, com o tamanho máximo de cada chunk e a sobreposição entre eles
+    return chunks
+
