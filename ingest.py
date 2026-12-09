@@ -23,3 +23,33 @@ BATCH_SIZE = 100 #define o tamanho do lote de documentos a serem processados de 
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"} #define as extensões de arquivo suportadas para ingestão de documentos
 
+def load_single_file(path: Path):
+    try:
+        suffix = path.suffix.lower() #obtém a extensão do arquivo em letras minúsculas
+        
+        if suffix == ".pdf":
+            loader = PyPDFLoader(str(path)) #cria um carregador de PDF para o arquivo especificado
+            docs = loader.load() #carrega o conteúdo do PDF em uma lista de documentos
+            
+        elif suffix in (".txt", ".md"):
+            try:
+                loader = TextLoader(str(path), encoding="utf-8") #cria um carregador de arquivos de texto para o arquivo especificado, usando a codificação UTF-8
+                docs = loader.load()
+            except UnicodeDecodeError:
+                logger.error(f"Encoding utf-8 falhou em {path.name}, tentando latin-1")
+                loader = TextLoader(str(path), encoding="latin-1")
+                docs = loader.load()
+            
+        elif suffix in (".doc", ".docx"):
+            loader = UnstructuredMarkdownLoader(str(path)) #cria um carregador de arquivos do Word para o arquivo especificado
+            docs = loader.load() 
+
+        else:
+            return []
+        
+        for doc in docs:
+            doc.metadata["source_file"] = path.name #adiciona o nome do arquivo como metadado em cada documento carregado
+        return docs #retorna a lista de documentos carregados
+    except Exception as e:
+        logger.error(f"Falha ao carregar {path.name}: {e}") #registra um erro caso ocorra uma exceção durante o carregamento do arquivo
+        return []
