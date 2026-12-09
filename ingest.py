@@ -3,7 +3,7 @@ import sys #biblioteca para interagir com o interpretador Python e acessar argum
 from pathlib import Path #biblioteca para manipular caminhos de arquivos e diretórios de forma independente do sistema operacional
 
 from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredMarkdownLoader) #biblioteca para carregar documentos PDF e arquivos de texto
-from langchain_text_splitters import RecursiveCharaxterTextSplitter #biblioteca para dividir textos em partes menores com base em caracteres e recursivamente
+from langchain_text_splitters import RecursiveCharacterTextSplitter #biblioteca para dividir textos em partes menores com base em caracteres e recursivamente
 from langchain_ollama import OllamaEmbeddings #biblioteca para gerar embeddings de texto usando o modelo Ollama
 from langchain_chroma import Chroma #biblioteca para criar e gerenciar vetores de embeddings usando a biblioteca Chroma
 
@@ -83,7 +83,7 @@ def load_documents():
     return flat_docs #retorna a lista de documentos carregados, achatada em uma única lista
 
 def split_documents(docs):
-    splitter = RecursiveCharaxterTextSplitter(
+    splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
         chunk_overlap=CHUNK_OVERLAP,
         separators=["\n\n", "\n", " ", ""],
@@ -124,3 +124,11 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
+    from pathlib import Path
+import ingest
+
+doc = ingest.load_single_file(Path("documentos/seu_arquivo.docx"))
+print(len(doc))
+print(doc[0].page_content[:300])
+print(doc[0].metadata)
