@@ -53,3 +53,32 @@ def load_single_file(path: Path):
     except Exception as e:
         logger.error(f"Falha ao carregar {path.name}: {e}") #registra um erro caso ocorra uma exceção durante o carregamento do arquivo
         return []
+
+def load_documents():
+    if not DOCS_DIR.exists() or not any(DOCS_DIR.iterdir()): #verifica se o diretório de documentos existe e se contém arquivos; caso contrário, registra um erro e encerra o programa
+        logger.error(f"Pasta '{DOCS_DIR}' não existe ou está vazia. Coloque arquivos nela antes de rodar")
+        sys.exit(1) #encerra o programa com um código de saída 1, indicando que ocorreu um erro
+        
+    all_docs = [] #cria uma lista para armazenar todos os documentos carregados
+    files = [f for f in DOCS_DIR.iterdir() if f.is_file()] #cria uma lista de todos os arquivos no diretório de documentos, ignorando subdiretórios
+    skipped = [] #cria uma lista para armazenar os arquivos que serão ignorados devido a extensões não suportadas
+        
+    for path in files:
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS: #verifica se a extensão do arquivo não está na lista de extensões suportadas; caso contrário, adiciona o nome do arquivo à lista de arquivos ignorados e continua para o próximo arquivo
+            skipped.append(path.name) #adiciona o nome do arquivo à lista de arquivos ignorados
+            continue
+        docs = load_single_file(path) #carrega o arquivo usando a função load_single_file e armazena os documentos resultantes na variável docs
+        if docs:
+                all_docs.append((path.name, docs)) #adiciona uma tupla contendo o nome do arquivo e a lista de documentos carregados à lista all_docs
+    if skipped:
+        logger.warning(f"{len(skipped)} arquivos com extensão não suportada foram ignorados: {skipped}") #registra um aviso indicando quantos arquivos foram ignorados devido a extensões não suportadas e lista os nomes desses arquivos
+        
+    loaded_files = [name for name, _ in all_docs] #cria uma lista contendo apenas os nomes dos arquivos que foram carregados com sucesso
+    failed_files = [f.name for f in files if f.suffix.lower() in SUPPORTED_EXTENSIONS and f.name not in loaded_files] #cria uma lista contendo os nomes dos arquivos que falharam ao serem carregados, filtrando apenas os arquivos com extensões suportadas
+    if failed_files:
+        logger.warning(f"{len(failed_files)} arquivo(s) falharam no carregamento: {failed_files}") #registra um aviso indicando quantos arquivos falharam ao serem carregados e lista os nomes desses arquivos
+        
+    flat_docs = [doc for _, docs in all_docs for doc in docs]
+    logger.info(f"{len(loaded_files)} arquivo(s) carregado(s) com sucesso, {len(flat_docs)} documento(s) no total") #registra uma mensagem informando quantos arquivos foram carregados com sucesso e o número total de documentos resultantes
+    return flat_docs #retorna a lista de documentos carregados, achatada em uma única lista
+
