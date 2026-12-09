@@ -117,3 +117,8 @@ def index_chunks(chunks):
     logger.info(f"Indexação concluída: {indexed}/{total} chunks persistidos em '{PERSIST_DIR}/'") #registra uma mensagem informando que a indexação foi concluída, indicando quantos chunks foram persistidos no diretório especificado
     return vectorstore #retorna o objeto de armazenamento de vetores após a indexação dos chunks
 
+def main():
+    docs = load_documents() #carrega os documentos do diretório especificado usando a função load_documents
+    chunks = split_documents(docs) #divide os documentos carregados em chunks usando a função split_documents
+    index_chunks(chunks) #indexa os chunks resultantes usando a função index_chunks, que cria embeddings e armazena os vetores no diretório especificado
+
