@@ -125,10 +125,3 @@ def main():
 if __name__ == "__main__":
     main()
     
-    from pathlib import Path
-import ingest
-
-doc = ingest.load_single_file(Path("documentos/seu_arquivo.docx"))
-print(len(doc))
-print(doc[0].page_content[:300])
-print(doc[0].metadata)
