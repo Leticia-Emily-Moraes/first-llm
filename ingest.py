@@ -1,6 +1,7 @@
 import logging #biblioteca de log para registrar mensagens de depuração, informações, avisos e erros
 import sys #biblioteca para interagir com o interpretador Python e acessar argumentos de linha de comando
 from pathlib import Path #biblioteca para manipular caminhos de arquivos e diretórios de forma independente do sistema operacional
+import chromadb #biblioteca para criar e gerenciar bancos de dados de vetores usando a biblioteca Chroma
 
 from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredWordDocumentLoader) #biblioteca para carregar documentos PDF e arquivos de texto
 from langchain_text_splitters import RecursiveCharacterTextSplitter #biblioteca para dividir textos em partes menores com base em caracteres e recursivamente
@@ -98,6 +99,14 @@ def index_chunks(chunks):
         sys.exit(1) #encerra o programa com um código de saída 1, indicando que ocorreu um erro
     
     embedding = OllamaEmbeddings(model=EMBED_MODEL) #cria um objeto de embeddings usando o modelo especificado
+    
+    client = chromadb.PersistentClient(path=PERSIST_DIR) #cria um cliente persistente do ChromaDB, que permite armazenar e recuperar vetores de embeddings de forma persistente no diretório especificado (PERSIST_DIR)
+    try:
+        client.delete_collection("student_papers")
+        logger.info("Coleção 'student_papers' existente removida antes de reindexar")
+    except Exception:
+        logger.info("Nenhuma coleção anterior encontrada, criando do zero")
+    
     vectorstore = Chroma(
         collection_name="student_papers",
         embedding_function=embedding,
