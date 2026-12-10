@@ -2,7 +2,7 @@ import logging #biblioteca de log para registrar mensagens de depuração, infor
 import sys #biblioteca para interagir com o interpretador Python e acessar argumentos de linha de comando
 from pathlib import Path #biblioteca para manipular caminhos de arquivos e diretórios de forma independente do sistema operacional
 
-from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredMarkdownLoader) #biblioteca para carregar documentos PDF e arquivos de texto
+from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredWordDocumentLoader) #biblioteca para carregar documentos PDF e arquivos de texto
 from langchain_text_splitters import RecursiveCharacterTextSplitter #biblioteca para dividir textos em partes menores com base em caracteres e recursivamente
 from langchain_ollama import OllamaEmbeddings #biblioteca para gerar embeddings de texto usando o modelo Ollama
 from langchain_chroma import Chroma #biblioteca para criar e gerenciar vetores de embeddings usando a biblioteca Chroma
@@ -41,7 +41,7 @@ def load_single_file(path: Path):
                 docs = loader.load()
             
         elif suffix in (".doc", ".docx"):
-            loader = UnstructuredMarkdownLoader(str(path)) #cria um carregador de arquivos do Word para o arquivo especificado
+            loader = UnstructuredWordDocumentLoader(str(path)) #carregador de Word (.doc via LibreOffice, .docx nativo)
             docs = loader.load() 
 
         else:
