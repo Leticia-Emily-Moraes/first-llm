@@ -1,136 +1,198 @@
-import logging #biblioteca de log para registrar mensagens de depuração, informações, avisos e erros
-import sys #biblioteca para interagir com o interpretador Python e acessar argumentos de linha de comando
-from pathlib import Path #biblioteca para manipular caminhos de arquivos e diretórios de forma independente do sistema operacional
-import chromadb #biblioteca para criar e gerenciar bancos de dados de vetores usando a biblioteca Chroma
+# Pipeline de ingestão para RAG: lê arquivos da pasta "documentos", extrai o texto
+# (com fallback de OCR para PDFs escaneados), divide em chunks, gera embeddings
+# com o Ollama e grava tudo em uma coleção persistente do ChromaDB.
+# Cada execução RECRIA a coleção do zero (não é incremental).
 
-from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredWordDocumentLoader) #biblioteca para carregar documentos PDF e arquivos de texto
-from langchain_text_splitters import RecursiveCharacterTextSplitter #biblioteca para dividir textos em partes menores com base em caracteres e recursivamente
-from langchain_ollama import OllamaEmbeddings #biblioteca para gerar embeddings de texto usando o modelo Ollama
-from langchain_chroma import Chroma #biblioteca para criar e gerenciar vetores de embeddings usando a biblioteca Chroma
+import logging #registro de mensagens (info, aviso, erro) com data/hora, em vez de usar print
+import sys #usado para encerrar o programa com código de saída (sys.exit)
+from pathlib import Path #manipulação de caminhos de arquivos independente do sistema operacional
+import chromadb #cliente nativo do ChromaDB, usado aqui para abrir o banco persistente e apagar a coleção antiga
+
+from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredWordDocumentLoader) #loaders de PDF (com camada de texto), texto puro e Word
+from langchain_text_splitters import RecursiveCharacterTextSplitter #divide textos longos em chunks, tentando quebrar em separadores naturais (parágrafo, linha, palavra)
+from langchain_ollama import OllamaEmbeddings #gera os embeddings (vetores) via servidor Ollama local; o modelo precisa estar baixado (ollama pull)
+from langchain_chroma import Chroma #wrapper do LangChain sobre o ChromaDB: recebe documentos, gera embeddings e grava na coleção
+from langchain_core.documents import Document #formato padrão de documento do LangChain (page_content + metadata); usado para devolver o resultado do OCR igual aos outros loaders
+
+from pdf2image import convert_from_path #converte cada página de um PDF em imagem (requer o Poppler instalado no sistema)
+import pytesseract #interface Python para o Tesseract (OCR); requer o Tesseract e o pacote de idioma "por" instalados no sistema
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%d-%m-%Y %H:%M:%S"
-) #configura o registro de log para exibir mensagens de nível INFO ou superior, com um formato específico que inclui a data, hora, nível de log e mensagem.
-logger = logging.getLogger("ingest") #cria um objeto de logger chamado "ingest" para registrar mensagens relacionadas ao processo de ingestão de documentos
+) #exibe mensagens a partir do nível INFO, no formato "dd-mm-aaaa hh:mm:ss [NÍVEL] mensagem"
+logger = logging.getLogger("ingest") #logger nomeado para as mensagens deste script
 
-DOCS_DIR = Path("documentos") #define o diretório onde os documentos a serem processados estão localizados
-PERSIST_DIR = "chroma_db" #define o diretório onde os vetores de embeddings serão armazenados
-EMBED_MODEL = "nomic-embed-text" #define o modelo de embeddings a ser usado para gerar vetores de texto
-CHUNK_SIZE = 1200 #define o tamanho máximo de cada chunk de texto ao dividir os documentos
-CHUNK_OVERLAP = 200 #define a sobreposição entre chunks de texto ao dividir os documentos
-BATCH_SIZE = 100 #define o tamanho do lote de documentos a serem processados de uma vez
+# ---------------------------------------------------------------- configuração
 
-SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"} #define as extensões de arquivo suportadas para ingestão de documentos
+BASE_DIR = Path(__file__).resolve().parent #pasta onde este script está; evita que os caminhos dependam de onde o comando é executado
+DOCS_DIR = BASE_DIR / "documentos" #pasta de entrada: arquivos a serem ingeridos (subpastas não são lidas)
+PERSIST_DIR = str(BASE_DIR / "chroma_db") #pasta onde o ChromaDB grava o banco em disco (str porque o chromadb espera texto)
+COLLECTION_NAME = "student_papers" #nome da coleção; o script de consulta precisa usar exatamente o mesmo nome
+EMBED_MODEL = "nomic-embed-text" #modelo do Ollama que gera os embeddings; trocar o modelo exige reindexar tudo (vetores de modelos diferentes não são comparáveis)
+
+CHUNK_SIZE = 1200 #tamanho máximo de cada chunk, em caracteres (não em tokens)
+CHUNK_OVERLAP = 200 #caracteres repetidos entre chunks vizinhos, para não perder contexto cortado na fronteira
+BATCH_SIZE = 100 #quantos chunks são enviados ao Ollama/Chroma por vez; um erro só perde o lote, não a execução inteira
+
+OCR_LANG = "por" #código Tesseract do idioma do OCR (português)
+OCR_DPI = 300 #resolução da imagem gerada a partir da página do PDF; mais alto lê melhor, mas é mais lento e usa mais memória
+MIN_CHARS_UTEIS = 50 #mínimo de caracteres (sem espaços nas pontas) para considerar que um arquivo tem texto; abaixo disso o PDF cai no OCR e, se continuar abaixo, o arquivo é descartado
+
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"} #extensões aceitas (em minúsculas); qualquer outra é ignorada com aviso
+
+# ---------------------------------------------------------------- carregamento
+
+def extrair_via_ocr(path: Path):
+    #Fallback para PDFs escaneados (só imagem). Devolve uma lista de Documents, um por página.
+    logger.info(f"'{path.name}': rodando OCR (pode demorar alguns segundos por página)") #o OCR é lento, então avisa que começou
+    paginas = convert_from_path(str(path), dpi=OCR_DPI) #uma imagem por página; carrega todas na memória, o que pesa em PDFs muito longos
+    docs = []
+    for i, pagina in enumerate(paginas):
+        texto = pytesseract.image_to_string(pagina, lang=OCR_LANG) #executa o Tesseract na imagem da página
+        docs.append(
+            Document(
+                page_content=texto,
+                metadata={"source_file": path.name, "page": i, "ocr": True}, #"page" começa em 0, igual ao PyPDFLoader; "ocr": True indica que o texto veio de OCR e pode conter erros de leitura
+            )
+        )
+    total_chars = sum(len(d.page_content.strip()) for d in docs)
+    logger.info(f"'{path.name}': OCR extraiu {total_chars} caracteres de {len(paginas)} página(s)") #permite conferir se o OCR realmente leu algo
+    return docs
 
 def load_single_file(path: Path):
+    #Carrega um arquivo e devolve a lista de Documents. Devolve [] se o formato não é tratado,
+    #se der erro ou se o arquivo não tiver texto útil; nunca levanta exceção, para não derrubar o lote.
     try:
-        suffix = path.suffix.lower() #obtém a extensão do arquivo em letras minúsculas
-        
+        suffix = path.suffix.lower() #minúsculas, para tratar ".PDF" e ".pdf" igual
+
         if suffix == ".pdf":
-            loader = PyPDFLoader(str(path)) #cria um carregador de PDF para o arquivo especificado
-            docs = loader.load() #carrega o conteúdo do PDF em uma lista de documentos
-            
+            loader = PyPDFLoader(str(path)) #lê a camada de texto do PDF, uma página por Document
+            docs = loader.load()
+            total_chars = sum(len(d.page_content.strip()) for d in docs) #soma o texto de todas as páginas
+            if total_chars < MIN_CHARS_UTEIS:
+                logger.warning(
+                    f"'{path.name}' extraiu só {total_chars} caracteres via PyPDFLoader "
+                    f"(provável PDF escaneado/sem camada de texto). Tentando OCR..."
+                )
+                docs = extrair_via_ocr(path) #descarta o resultado vazio e usa o do OCR
+
         elif suffix in (".txt", ".md"):
             try:
-                loader = TextLoader(str(path), encoding="utf-8") #cria um carregador de arquivos de texto para o arquivo especificado, usando a codificação UTF-8
+                loader = TextLoader(str(path), encoding="utf-8") #tenta UTF-8 primeiro, que é o padrão mais comum
                 docs = loader.load()
             except UnicodeDecodeError:
-                logger.error(f"Encoding utf-8 falhou em {path.name}, tentando latin-1")
-                loader = TextLoader(str(path), encoding="latin-1")
+                logger.warning(f"Encoding utf-8 falhou em {path.name}, tentando latin-1") #arquivos antigos em português costumam estar em latin-1
+                loader = TextLoader(str(path), encoding="latin-1") #latin-1 nunca falha ao decodificar, mas pode gerar caracteres errados se o encoding real for outro
                 docs = loader.load()
-            
+
         elif suffix in (".doc", ".docx"):
-            loader = UnstructuredWordDocumentLoader(str(path)) #carregador de Word (.doc via LibreOffice, .docx nativo)
-            docs = loader.load() 
+            loader = UnstructuredWordDocumentLoader(str(path)) #.docx é lido direto; .doc depende do LibreOffice instalado para conversão
+            docs = loader.load()
 
         else:
-            return []
-        
+            return [] #extensão sem tratamento (não deveria chegar aqui, pois load_documents já filtra)
+
         for doc in docs:
-            doc.metadata["source_file"] = path.name #adiciona o nome do arquivo como metadado em cada documento carregado
-        return docs #retorna a lista de documentos carregados
+            doc.metadata["source_file"] = path.name #identifica a origem de cada trecho; permite citar o arquivo na resposta do RAG
+
+        total_chars = sum(len(d.page_content.strip()) for d in docs)
+        if total_chars < MIN_CHARS_UTEIS:
+            logger.warning(f"'{path.name}' extraiu só {total_chars} caracteres de texto útil. Arquivo ignorado.") #última checagem, vale para todos os formatos e para o resultado do OCR
+            return []
+        return docs
     except Exception as e:
-        logger.error(f"Falha ao carregar {path.name}: {e}") #registra um erro caso ocorra uma exceção durante o carregamento do arquivo
+        logger.error(f"Falha ao carregar {path.name}: {e}") #um arquivo corrompido não deve interromper os demais
         return []
 
 def load_documents():
-    if not DOCS_DIR.exists() or not any(DOCS_DIR.iterdir()): #verifica se o diretório de documentos existe e se contém arquivos; caso contrário, registra um erro e encerra o programa
+    #Carrega todos os arquivos suportados de DOCS_DIR e devolve uma lista única de Documents.
+    if not DOCS_DIR.exists() or not any(DOCS_DIR.iterdir()):
         logger.error(f"Pasta '{DOCS_DIR}' não existe ou está vazia. Coloque arquivos nela antes de rodar")
-        sys.exit(1) #encerra o programa com um código de saída 1, indicando que ocorreu um erro
-        
-    all_docs = [] #cria uma lista para armazenar todos os documentos carregados
-    files = [f for f in DOCS_DIR.iterdir() if f.is_file()] #cria uma lista de todos os arquivos no diretório de documentos, ignorando subdiretórios
-    skipped = [] #cria uma lista para armazenar os arquivos que serão ignorados devido a extensões não suportadas
-        
+        sys.exit(1) #código 1 sinaliza erro para quem chamou o script
+
+    all_docs = [] #lista de (nome_do_arquivo, documentos); guardar o nome permite saber depois quais arquivos deram certo
+    files = [f for f in DOCS_DIR.iterdir() if f.is_file() and not f.name.startswith((".", "~$"))] #só arquivos (sem subpastas); ignora ocultos (.DS_Store) e temporários do Word (~$)
+    skipped = [] #arquivos com extensão não suportada, só para avisar no final
+
     for path in files:
-        if path.suffix.lower() not in SUPPORTED_EXTENSIONS: #verifica se a extensão do arquivo não está na lista de extensões suportadas; caso contrário, adiciona o nome do arquivo à lista de arquivos ignorados e continua para o próximo arquivo
-            skipped.append(path.name) #adiciona o nome do arquivo à lista de arquivos ignorados
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            skipped.append(path.name)
             continue
-        docs = load_single_file(path) #carrega o arquivo usando a função load_single_file e armazena os documentos resultantes na variável docs
+        docs = load_single_file(path) #[] significa falha ou arquivo sem texto útil
         if docs:
-                all_docs.append((path.name, docs)) #adiciona uma tupla contendo o nome do arquivo e a lista de documentos carregados à lista all_docs
+            all_docs.append((path.name, docs))
     if skipped:
-        logger.warning(f"{len(skipped)} arquivos com extensão não suportada foram ignorados: {skipped}") #registra um aviso indicando quantos arquivos foram ignorados devido a extensões não suportadas e lista os nomes desses arquivos
-        
-    loaded_files = [name for name, _ in all_docs] #cria uma lista contendo apenas os nomes dos arquivos que foram carregados com sucesso
-    failed_files = [f.name for f in files if f.suffix.lower() in SUPPORTED_EXTENSIONS and f.name not in loaded_files] #cria uma lista contendo os nomes dos arquivos que falharam ao serem carregados, filtrando apenas os arquivos com extensões suportadas
+        logger.warning(f"{len(skipped)} arquivos com extensão não suportada foram ignorados: {skipped}")
+
+    loaded_files = [name for name, _ in all_docs]
+    failed_files = [f.name for f in files if f.suffix.lower() in SUPPORTED_EXTENSIONS and f.name not in loaded_files] #suportados que não chegaram ao resultado: erro de leitura ou sem texto útil
     if failed_files:
-        logger.warning(f"{len(failed_files)} arquivo(s) falharam no carregamento: {failed_files}") #registra um aviso indicando quantos arquivos falharam ao serem carregados e lista os nomes desses arquivos
-        
-    flat_docs = [doc for _, docs in all_docs for doc in docs]
-    logger.info(f"{len(loaded_files)} arquivo(s) carregado(s) com sucesso, {len(flat_docs)} documento(s) no total") #registra uma mensagem informando quantos arquivos foram carregados com sucesso e o número total de documentos resultantes
-    return flat_docs #retorna a lista de documentos carregados, achatada em uma única lista
+        logger.warning(f"{len(failed_files)} arquivo(s) falharam no carregamento: {failed_files}")
+
+    flat_docs = [doc for _, docs in all_docs for doc in docs] #junta os documentos de todos os arquivos em uma lista só
+    logger.info(f"{len(loaded_files)} arquivo(s) carregado(s) com sucesso, {len(flat_docs)} documento(s) no total") #um PDF gera vários documentos (um por página)
+    return flat_docs
+
+# ---------------------------------------------------------------- chunking
 
 def split_documents(docs):
+    #Divide os documentos em chunks de até CHUNK_SIZE caracteres. Os metadados (arquivo, página) são copiados para cada chunk.
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
         chunk_overlap=CHUNK_OVERLAP,
-        separators=["\n\n", "\n", " ", ""],
+        separators=["\n\n", "\n", " ", ""], #tenta quebrar por parágrafo, depois linha, depois palavra e, por último, caractere
     )
-    chunks = splitter.split_documents(docs)
-    logger.info(f"{len(docs)} documento(s) -> {len(chunks)} chunk(s) de até {CHUNK_SIZE} caracteres com {CHUNK_OVERLAP} de sobreposição") #registra uma mensagem informando quantos documentos foram divididos em quantos chunks, com o tamanho máximo de cada chunk e a sobreposição entre eles
+    chunks = [c for c in splitter.split_documents(docs) if c.page_content.strip()] #descarta chunks vazios ou só com espaços, que fazem o Ollama falhar ao gerar embeddings
+    logger.info(f"{len(docs)} documento(s) -> {len(chunks)} chunk(s) de até {CHUNK_SIZE} caracteres com {CHUNK_OVERLAP} de sobreposição")
     return chunks
 
+# ---------------------------------------------------------------- indexação
+
 def index_chunks(chunks):
-    if not chunks: #verifica se a lista de chunks está vazia; caso esteja, registra um erro e encerra o programa
-        logger.error("Nenhum chunk para indexar. Encerrando.")
-        sys.exit(1) #encerra o programa com um código de saída 1, indicando que ocorreu um erro
-    
-    embedding = OllamaEmbeddings(model=EMBED_MODEL) #cria um objeto de embeddings usando o modelo especificado
-    
-    client = chromadb.PersistentClient(path=PERSIST_DIR) #cria um cliente persistente do ChromaDB, que permite armazenar e recuperar vetores de embeddings de forma persistente no diretório especificado (PERSIST_DIR)
+    #Gera embeddings dos chunks e grava na coleção do ChromaDB, apagando a coleção anterior.
+    if not chunks:
+        logger.error("Nenhum chunk para indexar. Encerrando.") #evita apagar o índice existente quando não há nada novo para gravar
+        sys.exit(1)
+
+    embedding = OllamaEmbeddings(model=EMBED_MODEL) #conecta ao Ollama local; falha só na primeira chamada se o servidor ou o modelo não estiverem disponíveis
+
+    client = chromadb.PersistentClient(path=PERSIST_DIR) #abre (ou cria) o banco em disco; os dados sobrevivem ao fim do script
     try:
-        client.delete_collection("student_papers")
-        logger.info("Coleção 'student_papers' existente removida antes de reindexar")
+        client.delete_collection(COLLECTION_NAME) #reindexação completa: sem isso, rodar duas vezes duplicaria os chunks
+        logger.info(f"Coleção '{COLLECTION_NAME}' existente removida antes de reindexar")
     except Exception:
-        logger.info("Nenhuma coleção anterior encontrada, criando do zero")
-    
+        logger.info("Nenhuma coleção anterior encontrada, criando do zero") #o chromadb levanta erro se a coleção não existe; é o caso normal na primeira execução
+
     vectorstore = Chroma(
-        collection_name="student_papers",
-        embedding_function=embedding,
-        persist_directory=PERSIST_DIR,
-    ) #cria um objeto de armazenamento de vetores usando a biblioteca Chroma, especificando o nome da coleção, a função de embeddings e o diretório de persistência
-    
+        client=client, #reusa o mesmo cliente que apagou a coleção
+        collection_name=COLLECTION_NAME, #cria a coleção, já que ela foi removida acima
+        embedding_function=embedding, #usada pelo add_documents para vetorizar o texto
+    )
+
     total = len(chunks)
     indexed = 0
-    for i in range(0, total, BATCH_SIZE): #itera sobre os chunks em lotes de tamanho BATCH_SIZE, processando cada lote separadamente
-        batch = chunks[i : i + BATCH_SIZE] #cria um lote de chunks a partir da lista de chunks, selecionando os elementos do índice i até i + BATCH_SIZE
+    failed_batches = 0
+    for i in range(0, total, BATCH_SIZE): #percorre a lista em passos de BATCH_SIZE
+        batch = chunks[i : i + BATCH_SIZE]
         try:
-            vectorstore.add_documents(batch) #adiciona o lote de chunks ao armazenamento de vetores
-            indexed += len(batch) #atualiza o contador de chunks indexados
-            logger.info(f"Lote {i // BATCH_SIZE + 1}: {indexed}/{total} chunks indexados") #registra uma mensagem informando quantos chunks foram indexados até o momento
+            vectorstore.add_documents(batch) #gera os embeddings do lote (chamadas ao Ollama) e grava no Chroma
+            indexed += len(batch)
+            logger.info(f"Lote {i // BATCH_SIZE + 1}: {indexed}/{total} chunks indexados")
         except Exception as e:
-            logger.error(f"Falha ao indexar lote {i // BATCH_SIZE + 1} (chunks {i}-{i + len(batch)}): {e}") #registra um erro caso ocorra uma exceção durante a indexação do lote de chunks
-    logger.info(f"Indexação concluída: {indexed}/{total} chunks persistidos em '{PERSIST_DIR}/'") #registra uma mensagem informando que a indexação foi concluída, indicando quantos chunks foram persistidos no diretório especificado
-    return vectorstore #retorna o objeto de armazenamento de vetores após a indexação dos chunks
+            logger.error(f"Falha ao indexar lote {i // BATCH_SIZE + 1} (chunks {i}-{i + len(batch)}): {e}") #segue para o próximo lote em vez de perder o trabalho já feito
+            failed_batches += 1
+    logger.info(f"Indexação concluída: {indexed}/{total} chunks gravados em '{PERSIST_DIR}/'")
+    if failed_batches:
+        logger.error(f"{failed_batches} lote(s) falharam; o índice está incompleto")
+        sys.exit(1) #código 1 para que scripts/CI percebam que a ingestão não foi completa
+    return vectorstore
 
 def main():
-    docs = load_documents() #carrega os documentos do diretório especificado usando a função load_documents
-    chunks = split_documents(docs) #divide os documentos carregados em chunks usando a função split_documents
-    index_chunks(chunks) #indexa os chunks resultantes usando a função index_chunks, que cria embeddings e armazena os vetores no diretório especificado
+    docs = load_documents() #1) lê os arquivos e extrai o texto
+    chunks = split_documents(docs) #2) divide o texto em chunks
+    index_chunks(chunks) #3) gera embeddings e grava no ChromaDB
 
 if __name__ == "__main__":
-    main()
-    
+    main() #só executa quando rodado direto (python ingest.py), não quando importado
