@@ -4,14 +4,15 @@
 # Cada execução RECRIA a coleção do zero (não é incremental).
 
 import logging #registro de mensagens (info, aviso, erro) com data/hora, em vez de usar print
+import os #leitura das variáveis de ambiente (modelos do Ollama)
 import sys #usado para encerrar o programa com código de saída (sys.exit)
 from pathlib import Path #manipulação de caminhos de arquivos independente do sistema operacional
-import chromadb #cliente nativo do ChromaDB, usado aqui para abrir o banco persistente e apagar a coleção antiga
+import chromadb #cliente nativo do ChromaDB: abre o banco persistente, apaga a coleção antiga e grava os chunks
+import ollama #cliente do servidor Ollama local; mesmo cliente usado pelo rag.py, para os embeddings serem gerados do mesmo jeito nos dois lados
+from dotenv import load_dotenv #lê o arquivo .env (OLLAMA_EMBED_MODEL etc.)
 
 from langchain_community.document_loaders import (PyPDFLoader, TextLoader, UnstructuredWordDocumentLoader) #loaders de PDF (com camada de texto), texto puro e Word
 from langchain_text_splitters import RecursiveCharacterTextSplitter #divide textos longos em chunks, tentando quebrar em separadores naturais (parágrafo, linha, palavra)
-from langchain_ollama import OllamaEmbeddings #gera os embeddings (vetores) via servidor Ollama local; o modelo precisa estar baixado (ollama pull)
-from langchain_chroma import Chroma #wrapper do LangChain sobre o ChromaDB: recebe documentos, gera embeddings e grava na coleção
 from langchain_core.documents import Document #formato padrão de documento do LangChain (page_content + metadata); usado para devolver o resultado do OCR igual aos outros loaders
 
 from pdf2image import convert_from_path #converte cada página de um PDF em imagem (requer o Poppler instalado no sistema)
@@ -27,10 +28,11 @@ logger = logging.getLogger("ingest") #logger nomeado para as mensagens deste scr
 # ---------------------------------------------------------------- configuração
 
 BASE_DIR = Path(__file__).resolve().parent #pasta onde este script está; evita que os caminhos dependam de onde o comando é executado
+load_dotenv(BASE_DIR / ".env") #carrega o .env do projeto; variáveis já definidas no ambiente têm prioridade
 DOCS_DIR = BASE_DIR / "documentos" #pasta de entrada: arquivos a serem ingeridos (subpastas não são lidas)
 PERSIST_DIR = str(BASE_DIR / "chroma_db") #pasta onde o ChromaDB grava o banco em disco (str porque o chromadb espera texto)
 COLLECTION_NAME = "student_papers" #nome da coleção; o script de consulta precisa usar exatamente o mesmo nome
-EMBED_MODEL = "nomic-embed-text" #modelo do Ollama que gera os embeddings; trocar o modelo exige reindexar tudo (vetores de modelos diferentes não são comparáveis)
+EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "bge-m3") #modelo do Ollama que gera os embeddings; trocar o modelo exige reindexar tudo (vetores de modelos diferentes não são comparáveis)
 
 CHUNK_SIZE = 1200 #tamanho máximo de cada chunk, em caracteres (não em tokens)
 CHUNK_OVERLAP = 200 #caracteres repetidos entre chunks vizinhos, para não perder contexto cortado na fronteira
@@ -38,6 +40,7 @@ BATCH_SIZE = 100 #quantos chunks são enviados ao Ollama/Chroma por vez; um erro
 
 OCR_LANG = "por" #código Tesseract do idioma do OCR (português)
 OCR_DPI = 300 #resolução da imagem gerada a partir da página do PDF; mais alto lê melhor, mas é mais lento e usa mais memória
+DOC_PREFIX = "search_document: " if EMBED_MODEL.startswith("nomic-embed-text") else "" #o nomic-embed-text foi treinado com prefixos de tarefa (documentos usam este, perguntas usam "search_query: ", ver rag.py); o bge-m3 não usa prefixo
 MIN_CHARS_UTEIS = 50 #mínimo de caracteres (sem espaços nas pontas) para considerar que um arquivo tem texto; abaixo disso o PDF cai no OCR e, se continuar abaixo, o arquivo é descartado
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"} #extensões aceitas (em minúsculas); qualquer outra é ignorada com aviso
@@ -113,7 +116,7 @@ def load_documents():
         sys.exit(1) #código 1 sinaliza erro para quem chamou o script
 
     all_docs = [] #lista de (nome_do_arquivo, documentos); guardar o nome permite saber depois quais arquivos deram certo
-    files = [f for f in DOCS_DIR.iterdir() if f.is_file() and not f.name.startswith((".", "~$"))] #só arquivos (sem subpastas); ignora ocultos (.DS_Store) e temporários do Word (~$)
+    files = sorted(f for f in DOCS_DIR.iterdir() if f.is_file() and not f.name.startswith((".", "~$"))) #ordem alfabética deixa a ingestão reproduzível; só arquivos (sem subpastas); ignora ocultos (.DS_Store) e temporários do Word (~$)
     skipped = [] #arquivos com extensão não suportada, só para avisar no final
 
     for path in files:
@@ -146,6 +149,15 @@ def split_documents(docs):
     )
     chunks = [c for c in splitter.split_documents(docs) if c.page_content.strip()] #descarta chunks vazios ou só com espaços, que fazem o Ollama falhar ao gerar embeddings
     logger.info(f"{len(docs)} documento(s) -> {len(chunks)} chunk(s) de até {CHUNK_SIZE} caracteres com {CHUNK_OVERLAP} de sobreposição")
+    # injeta o nome do arquivo de origem dentro do próprio texto do chunk, antes de embedar.
+    # sem isso, dois documentos com texto de corpo parecido (ex: um regulamento "I" e outro "II")
+    # geram embeddings quase idênticos, porque o nome do arquivo só ficava na metadata e nunca
+    # influenciava o vetor. Com o nome dentro do texto, a busca consegue diferenciar melhor
+    # qualquer par de documentos parecidos, não só um caso específico.
+    for chunk in chunks:
+        nome_arquivo = chunk.metadata.get("source_file", "")
+        if nome_arquivo:
+            chunk.page_content = f"[Documento: {nome_arquivo}]\n{chunk.page_content}"
     return chunks
 
 # ---------------------------------------------------------------- indexação
@@ -156,7 +168,11 @@ def index_chunks(chunks):
         logger.error("Nenhum chunk para indexar. Encerrando.") #evita apagar o índice existente quando não há nada novo para gravar
         sys.exit(1)
 
-    embedding = OllamaEmbeddings(model=EMBED_MODEL) #conecta ao Ollama local; falha só na primeira chamada se o servidor ou o modelo não estiverem disponíveis
+    try:
+        ollama.embed(model=EMBED_MODEL, input="teste") #checa servidor e modelo ANTES de apagar a coleção; sem isso, com o Ollama fora do ar o índice antigo seria perdido
+    except Exception as e:
+        logger.error(f"Ollama indisponível ou modelo '{EMBED_MODEL}' não baixado: {e}. Índice atual mantido.")
+        sys.exit(1)
 
     client = chromadb.PersistentClient(path=PERSIST_DIR) #abre (ou cria) o banco em disco; os dados sobrevivem ao fim do script
     try:
@@ -164,20 +180,22 @@ def index_chunks(chunks):
         logger.info(f"Coleção '{COLLECTION_NAME}' existente removida antes de reindexar")
     except Exception:
         logger.info("Nenhuma coleção anterior encontrada, criando do zero") #o chromadb levanta erro se a coleção não existe; é o caso normal na primeira execução
-
-    vectorstore = Chroma(
-        client=client, #reusa o mesmo cliente que apagou a coleção
-        collection_name=COLLECTION_NAME, #cria a coleção, já que ela foi removida acima
-        embedding_function=embedding, #usada pelo add_documents para vetorizar o texto
-    )
+    colecao = client.create_collection(COLLECTION_NAME, metadata={"embed_model": EMBED_MODEL}) #grava qual modelo gerou os vetores; o rag.py recusa consultar com outro modelo
 
     total = len(chunks)
     indexed = 0
     failed_batches = 0
     for i in range(0, total, BATCH_SIZE): #percorre a lista em passos de BATCH_SIZE
         batch = chunks[i : i + BATCH_SIZE]
+        textos = [c.page_content for c in batch]
         try:
-            vectorstore.add_documents(batch) #gera os embeddings do lote (chamadas ao Ollama) e grava no Chroma
+            vetores = ollama.embed(model=EMBED_MODEL, input=[DOC_PREFIX + t for t in textos])["embeddings"] #o prefixo vai só para o embedding; o texto gravado (e enviado ao LLM) fica limpo
+            colecao.add(
+                ids=[f"chunk-{i + j:06d}" for j in range(len(batch))], #ids sequenciais seguem a ordem arquivo -> página -> trecho; o rag.py usa isso para remontar documentos na ordem original
+                documents=textos,
+                embeddings=vetores,
+                metadatas=[c.metadata for c in batch],
+            )
             indexed += len(batch)
             logger.info(f"Lote {i // BATCH_SIZE + 1}: {indexed}/{total} chunks indexados")
         except Exception as e:
@@ -187,7 +205,6 @@ def index_chunks(chunks):
     if failed_batches:
         logger.error(f"{failed_batches} lote(s) falharam; o índice está incompleto")
         sys.exit(1) #código 1 para que scripts/CI percebam que a ingestão não foi completa
-    return vectorstore
 
 def main():
     docs = load_documents() #1) lê os arquivos e extrai o texto
